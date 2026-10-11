@@ -1,0 +1,53 @@
+From: Roland <roland@dayzrp.com>
+Subject: [PATCH] drm/amd/display: only skip HDMI FRL link verification on retrain
+
+should_verify_link_capability_destructively() skips the FRL link
+verification whenever link->frl_link_settings.frl_link_rate is non-zero,
+to keep the FRL status polling (DETECT_REASON_RETRAIN) from re-training
+an active link.
+
+frl_link_settings is only cleared when FRL training fails in
+enable_link_hdmi_frl(); disabling the link or losing the sink leaves it
+alone. After one successful FRL session the shortcut is therefore taken
+on every later detection too, including a real reconnect. The new sink
+keeps sink_signal = SIGNAL_TYPE_HDMI_TYPE_A from detection, because only
+the destructive path upgrades it to SIGNAL_TYPE_HDMI_FRL.
+
+On an LG C2 at 3840x2160@120 this shows up after the screen blanks and
+the TV goes to standby (HPD low, then high on wake): the stream comes
+back on TMDS as YCbCr 4:2:0 8 bpc, and vrr_capable drops to 0 because
+the "HDMI without FreeSync VCP code" check only applies to
+SIGNAL_TYPE_HDMI_TYPE_A. No FRL training is attempted, and the state
+sticks until reboot:
+
+  detect_link_and_local_sink: link=3 ... is now Connected prev_sink=0 edid same=0
+  amdgpu_dm_update_freesync_caps: VRR: enter signal=4 hdmi_vrr=1 ...
+  amdgpu_dm_update_freesync_caps: VRR: amd_vsdb fs_sup=1 min=40 max=120 fs_capable=1
+  amdgpu_dm_update_freesync_caps: VRR: caps result: freesync_capable=0 min_vfreq=40 max_vfreq=120
+  link_set_dpms_on_pre_enable_link: dispname=LG TV SSCR2 signal=4 link=3
+
+Restrict the shortcut to DETECT_REASON_RETRAIN, the case it was added
+for. link_detect() handles RETRAIN without re-reading the sink, so the
+existing local_sink keeps SIGNAL_TYPE_HDMI_FRL there.
+
+---
+--- a/drivers/gpu/drm/amd/display/dc/link/link_detection.c
++++ b/drivers/gpu/drm/amd/display/dc/link/link_detection.c
+@@ -992,8 +992,16 @@
+ 		 * polling work takes the destructive path, blanking the display
+ 		 * and stalling the compositor under dc_lock for the duration
+ 		 * of a full hdmi_frl_verify_link_cap() re-training sequence.
++		 *
++		 * Only do this for RETRAIN. frl_link_settings is not cleared
++		 * when the link is disabled or the sink goes away, so on a
++		 * real (re)connect it still holds the rate of the previous
++		 * session. Skipping verification there leaves the new sink at
++		 * SIGNAL_TYPE_HDMI_TYPE_A: the stream drops to TMDS (YCbCr420
++		 * at 4k120) and VRR is lost, until the next reboot.
+ 		 */
+-		if (link->frl_link_settings.frl_link_rate != 0)
++		if (reason == DETECT_REASON_RETRAIN &&
++		    link->frl_link_settings.frl_link_rate != 0)
+ 			destrictive = false;
+ 		if (destrictive) {
+ 			if (is_hdmi_frl_in_use(link)) {
