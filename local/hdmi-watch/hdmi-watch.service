@@ -1,0 +1,13 @@
+[Unit]
+Description=Log LG C2 HDMI link / colour format / VRR state changes
+After=systemd-udevd.service
+
+[Service]
+ExecStart=/usr/local/bin/hdmi-watch run
+Restart=on-failure
+RestartSec=5
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Installed as /usr/lib/systemd/system-sleep/hdmi-watch; $1 = pre|post, $2 = suspend|hibernate|...
+exec /usr/local/bin/hdmi-watch sleep "$1" "$2"

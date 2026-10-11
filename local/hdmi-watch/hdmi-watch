@@ -1,0 +1,308 @@
+#!/usr/bin/env bash
+# Long-running logger for the LG C2 "wakes up in YCbCr without VRR" problem.
+#
+# Runs as root (systemd: hdmi-watch.service). Writes to /var/log/hdmi-watch/:
+#   hdmi-watch.log   one block per state change, hotplug, DPMS change, sleep/resume
+#   kmsg.log         kernel drm/amdgpu lines (incl. drm.debug output during windows)
+#   snap/            full debugfs dumps (atomic state, DTN log) per state change
+#   edid-<sha1>.bin  every distinct EDID ever read from the TV
+#
+# drm.debug is normally 0 (it floods). It is raised to $DEBUG_MASK for a window
+# around events that can lead to re-detection: DPMS off, any drm uevent, and
+# suspend (via the system-sleep hook). Link detection and FRL training on the
+# way back up are then captured in kmsg.log.
+#
+# Subcommands:
+#   hdmi-watch run            main loop (what the service runs)
+#   hdmi-watch sleep pre|post called from /usr/lib/systemd/system-sleep
+#   hdmi-watch mark [text]    add a manual marker ("TV says YCbCr now")
+#   hdmi-watch snap [why]     force a full snapshot now
+#   hdmi-watch redetect       try to recover: re-run link detection via debugfs
+set -uo pipefail
+
+CONN=${HDMI_WATCH_CONN:-HDMI-A-2}
+DEBUG_MASK=${HDMI_WATCH_DEBUG_MASK:-0x6}   # DRIVER|KMS
+WINDOW_S=${HDMI_WATCH_WINDOW_S:-120}
+POLL_S=2
+SESSION_USER=${HDMI_WATCH_USER:-roland}
+
+LOGDIR=/var/log/hdmi-watch
+RUNDIR=/run/hdmi-watch
+LOG=$LOGDIR/hdmi-watch.log
+KLOG=$LOGDIR/kmsg.log
+MAX_BYTES=$((64 * 1024 * 1024))
+
+ts() { date '+%F %T.%3N'; }
+log() { printf '%s %s\n' "$(ts)" "$*" >>"$LOG"; }
+
+rotate() {
+	local f=$1
+	[[ -f $f ]] || return 0
+	if (($(stat -c %s "$f") > MAX_BYTES)); then
+		mv -f "$f" "$f.1"
+		: >"$f"
+		chmod 644 "$f"
+	fi
+}
+
+sysconn() {
+	local d
+	for d in /sys/class/drm/card*-"$CONN"; do
+		[[ -d $d ]] && { echo "$d"; return; }
+	done
+}
+
+dri_dir() {
+	local d
+	for d in /sys/kernel/debug/dri/*/; do
+		[[ -d $d/$CONN ]] && { echo "${d%/}"; return; }
+	done
+}
+
+# Print the atomic-state block for our connector and the CRTC it drives.
+state_blocks() {
+	local dri=$1
+	awk -v conn="$CONN" '
+		/^[a-z]+\[[0-9]+\]: / { blk = $0; want = 0 }
+		$0 ~ "^connector\\[[0-9]+\\]: " conn "$" { want = 1 }
+		want && /^\tcrtc=/ { split($0, a, "="); crtc = a[2] }
+		{ lines[NR] = $0; inblk[NR] = blk; w[NR] = want }
+		END {
+			for (i = 1; i <= NR; i++) {
+				if (w[i]) print lines[i]
+				else if (crtc != "" && crtc != "(null)" &&
+					 inblk[i] ~ "^crtc\\[[0-9]+\\]: " crtc "$") print lines[i]
+			}
+		}' "$dri/state" 2>/dev/null
+}
+
+crtc_of_conn() {
+	state_blocks "$1" | sed -n 's/^\tcrtc=//p' | head -1
+}
+
+# KMS properties as userspace sees them: vrr_capable, color format, Colorspace,
+# max bpc, link-status on the connector, VRR_ENABLED on its CRTC.
+# Enum values: color format AUTO=0 RGB=1 444=2 422=3 420=4; link-status Good=0 Bad=1.
+kms_props() {
+	timeout 5 modetest -M amdgpu -e -c -p 2>/dev/null | awk -v conn="$CONN" '
+		/^Encoders:/ { sec = "enc"; next }
+		/^Connectors:/ { sec = "conn"; next }
+		/^CRTCs:/ { sec = "crtc"; next }
+		/^Planes:/ { sec = "" }
+		sec == "enc" && /^[0-9]+\t/ { enc2crtc[$1] = $2 }
+		sec == "conn" && /^[0-9]+\t/ { mine = ($4 == conn); if (mine) crtc = enc2crtc[$2] }
+		sec == "crtc" && /^[0-9]+\t/ { mine = ($1 == crtc && crtc != 0) }
+		mine && /^\t[0-9]+ [^:]+:$/ { sub(/^\t[0-9]+ /, ""); sub(/:$/, ""); prop = $0 }
+		mine && /^\t\tvalue: / &&
+		    prop ~ /^(vrr_capable|color format|Colorspace|max bpc|link-status|VRR_ENABLED)$/ {
+			gsub(/ /, "_", prop); printf "%s=%s ", prop, $2
+		}' | sed 's/ $//'
+}
+
+# kscreen-doctor needs the user's Wayland session.
+kscreen() {
+	local uid
+	uid=$(id -u "$SESSION_USER" 2>/dev/null) || return
+	[[ -S /run/user/$uid/wayland-0 ]] || return
+	timeout 5 runuser -u "$SESSION_USER" -- env XDG_RUNTIME_DIR=/run/user/"$uid" \
+		WAYLAND_DISPLAY=wayland-0 QT_QPA_PLATFORM=wayland kscreen-doctor -o 2>/dev/null |
+		sed 's/\x1b\[[0-9;]*m//g' |
+		awk -v conn="$CONN" '/^Output:/ { show = ($3 == conn) } show && !/Modes:/'
+}
+
+# Compact one-line fingerprint; a change triggers a full snapshot.
+fingerprint() {
+	local sc dri crtc edid_sha
+	sc=$(sysconn)
+	dri=$(dri_dir)
+	edid_sha=$(sha1sum <"$sc/edid" 2>/dev/null | cut -c1-12)
+	printf 'status=%s dpms=%s enabled=%s edid=%s' \
+		"$(cat "$sc/status" 2>/dev/null)" "$(cat "$sc/dpms" 2>/dev/null)" \
+		"$(cat "$sc/enabled" 2>/dev/null)" "${edid_sha:-none}"
+	printf ' %s' "$(kms_props)"
+	[[ -n $dri ]] || return
+	printf ' vrr_range=[%s]' "$(tr '\n' ' ' <"$dri/$CONN/vrr_range" 2>/dev/null | sed 's/ *$//')"
+	printf ' output_bpc=[%s]' "$(tr '\n' ' ' <"$dri/$CONN/output_bpc" 2>/dev/null | sed 's/ *$//')"
+	crtc=$(crtc_of_conn "$dri")
+	if [[ -n $crtc && $crtc != "(null)" && -d $dri/$crtc ]]; then
+		printf ' %s colorspace=%s bpc=%s' "$crtc" \
+			"$(cat "$dri/$crtc/amdgpu_current_colorspace" 2>/dev/null)" \
+			"$(cat "$dri/$crtc/amdgpu_current_bpc" 2>/dev/null)"
+		state_blocks "$dri" | grep -E '^\t(active|vrr_enabled|color_format|colorspace)=|mode: ' |
+			sed 's/^\t//; s/mode: \("[^"]*"\): \([0-9]*\).*/mode=\1@\2/' | tr '\n' ' ' | sed 's/^/ /; s/ *$//'
+	fi
+}
+
+snapshot() {
+	local why=$1 sc dri stamp out sha
+	sc=$(sysconn)
+	dri=$(dri_dir)
+	stamp=$(date +%Y%m%d-%H%M%S)
+	out=$LOGDIR/snap/$stamp-${why//[^A-Za-z0-9_-]/_}
+	mkdir -p "$out"
+
+	if [[ -r $sc/edid ]]; then
+		sha=$(sha1sum <"$sc/edid" | cut -d' ' -f1)
+		if [[ -n $sha && ! -e $LOGDIR/edid-$sha.bin ]]; then
+			cat "$sc/edid" >"$LOGDIR/edid-$sha.bin"
+			edid-decode "$LOGDIR/edid-$sha.bin" >"$LOGDIR/edid-$sha.txt" 2>&1
+			log "NEW EDID $sha ($(stat -c %s "$LOGDIR/edid-$sha.bin") bytes) saved"
+		fi
+	fi
+	if [[ -n $dri ]]; then
+		cp "$dri/state" "$out/state" 2>/dev/null
+		cat "$dri/amdgpu_dm_dtn_log" >"$out/dtn_log" 2>/dev/null
+		for f in vrr_range output_bpc force_yuv_pixel_format; do
+			cat "$dri/$CONN/$f" >"$out/$f" 2>/dev/null
+		done
+	fi
+	kscreen >"$out/kscreen" 2>/dev/null
+
+	{
+		printf '%s SNAPSHOT (%s) -> snap/%s\n' "$(ts)" "$why" "${out##*/}"
+		printf '    %s\n' "$(fingerprint)"
+		[[ -n $dri ]] && state_blocks "$dri" | sed 's/^/    | /'
+		sed 's/^/    k /' "$out/kscreen" | grep -E 'enabled|connected|Vrr|RgbRange|HDR:|Color resolution|Wide Color|Geometry' || true
+	} >>"$LOG"
+	chmod -R a+rX "$LOGDIR"
+}
+
+# drm.debug window handling. The deadline is wall-clock, so it lapses across a
+# long suspend; `sleep post` reopens it after resume.
+debug_param=/sys/module/drm/parameters/debug
+
+window_open() {
+	local why=$1 now
+	now=$(date +%s)
+	echo $((now + WINDOW_S)) >"$RUNDIR/deadline"
+	if [[ $(cat "$debug_param") != "$((DEBUG_MASK))" ]]; then
+		echo "$DEBUG_MASK" >"$debug_param"
+		log "drm.debug=$DEBUG_MASK on ($why)"
+	fi
+}
+
+window_tick() {
+	local dl dpms
+	[[ -f $RUNDIR/deadline ]] || return
+	dl=$(cat "$RUNDIR/deadline")
+	dpms=$(cat "$(sysconn)/dpms" 2>/dev/null)
+	# Keep it open while the screen is off, so the wake-up detection is caught.
+	if [[ $dpms != On ]]; then
+		echo $(($(date +%s) + WINDOW_S)) >"$RUNDIR/deadline"
+		return
+	fi
+	if (($(date +%s) > dl)); then
+		echo 0 >"$debug_param"
+		rm -f "$RUNDIR/deadline"
+		log "drm.debug=0 off (window expired)"
+	fi
+}
+
+kmsg_reader() {
+	# --follow-new: only messages from now on; -x: show level.
+	dmesg --follow-new -k -x --time-format iso 2>/dev/null |
+		grep --line-buffered -E 'amdgpu|\[drm|drm:|HDMI|hdmi|FRL|frl|VRR|vrr|EDID|edid|PM: (suspend|resume)|ACPI: PM' |
+		grep --line-buffered -v -E 'HDR SB:' |
+		while IFS= read -r l; do
+			printf '%s\n' "$l" >>"$KLOG"
+		done
+}
+
+udev_reader() {
+	udevadm monitor --kernel --property --subsystem-match=drm 2>/dev/null |
+		while IFS= read -r l; do
+			case $l in
+			KERNEL\[*) ev=$l; props= ;;
+			HOTPLUG=* | CONNECTOR=* | PROPERTY=* | LEASE=*) props+=" $l" ;;
+			'')
+				[[ -n ${ev:-} ]] || continue
+				log "UDEV ${ev#KERNEL}${props}"
+				window_open udev
+				# Detection + compositor reaction take a few seconds.
+				(sleep 3; snapshot after-udev-3s) &
+				(sleep 15; snapshot after-udev-15s) &
+				ev=
+				;;
+			esac
+		done
+}
+
+run() {
+	mkdir -p "$LOGDIR/snap" "$RUNDIR"
+	chmod 755 "$LOGDIR"
+	touch "$LOG" "$KLOG"
+	chmod 644 "$LOG" "$KLOG"
+	mount | grep -q ' /sys/kernel/debug ' || mount -t debugfs none /sys/kernel/debug
+	echo 0 >"$debug_param"
+
+	log "=== hdmi-watch start, kernel $(uname -r), conn $CONN, cmdline: $(cat /proc/cmdline)"
+	snapshot start
+
+	kmsg_reader &
+	udev_reader &
+	trap 'trap - EXIT TERM INT; echo 0 >"$debug_param"; log "=== hdmi-watch stop"; kill 0' EXIT TERM INT
+
+	local prev cur last_dpms dpms n=0
+	prev=$(fingerprint)
+	last_dpms=$(cat "$(sysconn)/dpms" 2>/dev/null)
+	while sleep "$POLL_S"; do
+		dpms=$(cat "$(sysconn)/dpms" 2>/dev/null)
+		if [[ $dpms != "$last_dpms" ]]; then
+			log "DPMS $last_dpms -> $dpms"
+			[[ $dpms != On ]] && window_open dpms-off
+			last_dpms=$dpms
+		fi
+		window_tick
+		if [[ -e $RUNDIR/resumed ]]; then
+			rm -f "$RUNDIR/resumed"
+			(sleep 5; snapshot resume-5s) &
+			(sleep 20; snapshot resume-20s) &
+		fi
+
+		# Fingerprint every 10 s; cheap but takes the modeset locks briefly.
+		((n++ % 5 == 0)) || continue
+		cur=$(fingerprint)
+		if [[ $cur != "$prev" ]]; then
+			log "CHANGE"
+			log "  was: $prev"
+			log "  now: $cur"
+			snapshot change
+			prev=$cur
+		fi
+		if ((n % 1800 == 0)); then
+			log "heartbeat: $cur"
+			rotate "$KLOG"
+			rotate "$LOG"
+			# Keep the newest 400 snapshot dirs.
+			ls -1d "$LOGDIR"/snap/*/ 2>/dev/null | head -n -400 | xargs -r rm -rf
+		fi
+	done
+}
+
+case "${1:-run}" in
+run) run ;;
+sleep)
+	mkdir -p "$RUNDIR"
+	log "SLEEP ${2:-?} ${3:-}"
+	window_open "sleep-${2:-?}"
+	# Hook processes are killed when systemd-sleep exits; let the main loop
+	# take the post-resume snapshots.
+	[[ ${2:-} == post ]] && touch "$RUNDIR/resumed"
+	;;
+mark | snap | redetect) ((EUID == 0)) || exec sudo "$0" "$@" ;;&
+mark) log "MARK ${*:2}"; snapshot mark ;;
+snap) snapshot "${2:-manual}" ;;
+redetect)
+	# Recovery attempt without reboot: re-run amdgpu link detection (EDID read +
+	# FRL capability verification) as if the TV had been re-plugged.
+	mkdir -p "$RUNDIR"
+	log "REDETECT requested"
+	snapshot before-redetect
+	window_open redetect
+	echo 1 >"$(dri_dir)/$CONN/trigger_hotplug" && log "REDETECT trigger_hotplug written"
+	sleep 8
+	snapshot after-redetect
+	tail -n 30 "$LOG"
+	;;
+*) echo "usage: $0 run|sleep pre|post|mark [text]|snap [why]|redetect" >&2; exit 1 ;;
+esac
