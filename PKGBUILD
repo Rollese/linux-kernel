@@ -70,10 +70,8 @@ source=(
   0022-tcp-write-buffer.patch
   0023-amdgpu-max-power-limit-115pct.patch
   0025-amdgpu-dm-hdmi-freesync-on-desktop.patch
-  0028-amdgpu-dc-hdmi-frl-verify-on-reconnect.patch
 )
 b2sums=(
-  'SKIP'
   'SKIP'
   'SKIP'
   'SKIP'
