@@ -98,7 +98,7 @@ b2sums=(
   'SKIP'
 )
 
-export LINUX_COMMIT=a90ee4305c4a5df72c11b31dacfdc76e00fcf78a
+export LINUX_COMMIT=c03c1a14507dfaf8b856c2608f9ac216021fc222
 export KBUILD_BUILD_HOST=archlinux
 export KBUILD_BUILD_USER=$pkgbase
 export KBUILD_BUILD_TIMESTAMP="$(date -Ru${SOURCE_DATE_EPOCH:+d @$SOURCE_DATE_EPOCH})"
