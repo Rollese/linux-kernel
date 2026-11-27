@@ -124,6 +124,8 @@ soundcore
 ttm
 uas
 udf
+uhid
+uinput
 usb
 usbhid
 usb_storage
